@@ -21,6 +21,10 @@ import {
   throwIfOrderChangeIsNotActive,
 } from "../../utils/order-validation"
 import { validateReturnReasons } from "../../utils/validate-return-reason"
+import {
+  validateReturnEligibility,
+  throwIfReturnNotEligible,
+} from "../../utils/validate-return-eligibility"
 import { createOrderChangeActionsWorkflow } from "../create-order-change-actions"
 import { refreshReturnShippingWorkflow } from "./refresh-shipping"
 /**
@@ -30,7 +34,7 @@ export type RequestItemReturnValidationStepInput = {
   /**
    * The order's details.
    */
-  order: Pick<OrderDTO, "id" | "items">
+  order: Pick<OrderDTO, "id" | "items" | "created_at">
   /**
    * The return's details.
    */
@@ -105,6 +109,34 @@ export const requestItemReturnValidationStep = createStep(
       { orderId: order.id, inputItems: items },
       context
     )
+
+    const orderItemsMap = new Map(
+      (order.items || []).map((item) => [item.id, item])
+    )
+
+    const validationItems = items.map((item) => {
+      const orderItem = orderItemsMap.get(item.id)
+      const orderItemDetail = (orderItem as any)?.detail || {}
+      return {
+        id: item.id,
+        quantity: item.quantity,
+        product_id: (orderItem as any)?.product_id,
+        fulfilled_quantity: orderItemDetail.fulfilled_quantity ?? 0,
+        return_requested_quantity: orderItemDetail.return_requested_quantity ?? 0,
+        return_received_quantity: orderItemDetail.return_received_quantity ?? 0,
+      }
+    })
+
+    const eligibilityResult = await validateReturnEligibility(
+      {
+        orderId: order.id,
+        orderCreatedAt: order.created_at as Date,
+        items: validationItems,
+      },
+      context
+    )
+
+    throwIfReturnNotEligible(eligibilityResult)
   }
 )
 
@@ -149,7 +181,7 @@ export const requestItemReturnWorkflow = createWorkflow(
 
     const order: OrderDTO = useRemoteQueryStep({
       entry_point: "orders",
-      fields: ["id", "status", "canceled_at", "items.*"],
+      fields: ["id", "status", "canceled_at", "created_at", "items.*"],
       variables: { id: orderReturn.order_id },
       list: false,
       throw_if_key_not_found: true,
