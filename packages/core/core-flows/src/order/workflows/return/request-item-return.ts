@@ -116,10 +116,14 @@ export const requestItemReturnValidationStep = createStep(
 
     const validationItems = items.map((item) => {
       const orderItem = orderItemsMap.get(item.id)
+      const orderItemDetail = (orderItem as any)?.detail || {}
       return {
         id: item.id,
         quantity: item.quantity,
         product_id: (orderItem as any)?.product_id,
+        fulfilled_quantity: orderItemDetail.fulfilled_quantity ?? 0,
+        return_requested_quantity: orderItemDetail.return_requested_quantity ?? 0,
+        return_received_quantity: orderItemDetail.return_received_quantity ?? 0,
       }
     })
 

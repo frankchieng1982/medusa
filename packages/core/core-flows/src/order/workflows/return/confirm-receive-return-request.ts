@@ -34,7 +34,13 @@ import {
   throwIfIsCancelled,
   throwIfOrderChangeIsNotActive,
 } from "../../utils/order-validation"
+import {
+  getReturnEligibilityRulesForItems,
+  ProductDTO,
+  ReturnEligibilityRuleDTO,
+} from "../../utils/validate-return-eligibility"
 import { createOrUpdateOrderPaymentCollectionWorkflow } from "../create-or-update-order-payment-collection"
+import { ContainerRegistrationKeys, MedusaError } from "@medusajs/framework/utils"
 
 /**
  * The data to validate that a return receival can be confirmed.
@@ -94,76 +100,151 @@ export const confirmReceiveReturnValidationStep = createStep(
   }
 )
 
-// Loop through the items in the return and prepare the inventory adjustment of items associated with each variant
-function prepareInventoryUpdate({ orderReturn, returnedQuantityMap }) {
-  const inventoryAdjustment: {
+export type PrepareInventoryUpdateInput = {
+  orderReturn: {
+    id: string
+    location_id: string | null
+    items: any[]
+  }
+  returnedQuantityMap: Record<string, BigNumberInput>
+  orderId: string
+  orderCreatedAt: Date
+}
+
+export type PrepareInventoryUpdateResult = {
+  autoRestockItems: {
     inventory_item_id: string
     location_id: string
     adjustment: BigNumberInput
-  }[] = []
+  }[]
+  manualRestockItems: {
+    itemId: string
+    variantId: string
+    productId: string
+    quantity: number
+    categoryName?: string
+  }[]
+}
 
-  let hasManagedInventory = false
-  let hasStockLocation = false
+export const prepareInventoryUpdateWithEligibilityStep = createStep(
+  "prepare-inventory-update-with-eligibility",
+  async function (
+    {
+      orderReturn,
+      returnedQuantityMap,
+      orderId,
+      orderCreatedAt,
+    }: PrepareInventoryUpdateInput,
+    { container }
+  ): Promise<PrepareInventoryUpdateResult> {
+    const inventoryAdjustmentItems: {
+      inventory_item_id: string
+      location_id: string
+      adjustment: BigNumberInput
+      variant_id: string
+    }[] = []
 
-  const productVariantInventoryItems = new Map<string, any>()
+    let hasManagedInventory = false
+    let hasStockLocation = false
 
-  // Create the map of inventory item ids associated with each variant that have inventory management
-  deepFlatMap(
-    orderReturn.items,
-    "item.variant.inventory_items.inventory.location_levels",
-    ({ variant, inventory_items, location_levels }) => {
-      if (!variant?.manage_inventory) {
-        return
+    const variantInventoryItems = new Map<string, {
+      variant_id: string
+      inventory_item_id: string
+      required_quantity: number
+    }>()
+
+    deepFlatMap(
+      orderReturn.items,
+      "item.variant.inventory_items.inventory.location_levels",
+      ({ variant, inventory_items, location_levels }) => {
+        if (!variant?.manage_inventory) {
+          return
+        }
+        hasManagedInventory = true
+
+        if (location_levels?.location_id !== orderReturn.location_id) {
+          return
+        }
+        hasStockLocation = true
+
+        if (!inventory_items) {
+          return
+        }
+
+        const inventoryItemId = inventory_items.inventory_item_id
+
+        if (!variantInventoryItems.has(inventoryItemId)) {
+          variantInventoryItems.set(inventoryItemId, {
+            variant_id: inventory_items.variant_id,
+            inventory_item_id: inventoryItemId,
+            required_quantity: inventory_items.required_quantity,
+          })
+        }
       }
-      hasManagedInventory = true
+    )
 
-      if (location_levels?.location_id !== orderReturn.location_id) {
-        return
-      }
-      hasStockLocation = true
+    if (hasManagedInventory && !hasStockLocation) {
+      throw new MedusaError(
+        MedusaError.Types.INVALID_DATA,
+        `Cannot receive the Return at location ${orderReturn.location_id}`
+      )
+    }
 
-      if (!inventory_items) {
-        return
-      }
+    for (const [variantId, quantity] of Object.entries(returnedQuantityMap)) {
+      const inventoryItemsByVariant = Array.from(
+        variantInventoryItems.values()
+      ).filter((i) => i.variant_id === variantId)
 
-      const inventoryItemId = inventory_items.inventory_item_id
-
-      if (!productVariantInventoryItems.has(inventoryItemId)) {
-        productVariantInventoryItems.set(inventoryItemId, {
-          variant_id: inventory_items.variant_id,
-          inventory_item_id: inventoryItemId,
-          required_quantity: inventory_items.required_quantity,
+      for (const inventoryItem of inventoryItemsByVariant) {
+        inventoryAdjustmentItems.push({
+          inventory_item_id: inventoryItem.inventory_item_id,
+          location_id: orderReturn.location_id!,
+          adjustment: MathBN.mult(
+            quantity as number,
+            inventoryItem.required_quantity
+          ),
+          variant_id: variantId,
         })
       }
     }
-  )
 
-  if (hasManagedInventory && !hasStockLocation) {
-    throw new Error(
-      `Cannot receive the Return at location ${orderReturn.location_id}`
-    )
-  }
+    const returnItemIds = (orderReturn.items || []).map((item: any) => item.item_id)
+    const returnItemQuantities: Record<string, number> = {}
+    const returnItemVariantIds: Record<string, string> = {}
+    const returnItemProductIds: Record<string, string> = {}
 
-  // Adjust the inventory of all inventory items of each variant in the return
-  for (const [variantId, quantity] of Object.entries(returnedQuantityMap)) {
-    const inventoryItemsByVariant = Array.from(
-      productVariantInventoryItems.values()
-    ).filter((i) => i.variant_id === variantId)
-
-    for (const inventoryItem of inventoryItemsByVariant) {
-      inventoryAdjustment.push({
-        inventory_item_id: inventoryItem.inventory_item_id,
-        location_id: orderReturn.location_id,
-        adjustment: MathBN.mult(
-          quantity as number,
-          inventoryItem.required_quantity
-        ),
-      })
+    for (const item of (orderReturn.items || [])) {
+      const itemId = (item as any).item_id
+      returnItemQuantities[itemId] = (item as any).quantity
+      returnItemVariantIds[itemId] = (item as any).item?.variant_id
+      returnItemProductIds[itemId] = (item as any).item?.product_id
     }
-  }
 
-  return inventoryAdjustment
-}
+    const itemsForRules = returnItemIds.map((itemId) => ({
+      id: itemId,
+      product_id: returnItemProductIds[itemId],
+      variant_id: returnItemVariantIds[itemId],
+    }))
+
+    const result = await getReturnEligibilityRulesForItems(
+      {
+        items: itemsForRules,
+        orderId,
+        orderCreatedAt,
+        returnItemIds,
+        returnItemQuantities,
+        returnItemVariantIds,
+        returnItemProductIds,
+        locationId: orderReturn.location_id || "",
+        inventoryAdjustmentItems,
+        variantInventoryItems,
+      },
+      { container }
+    )
+
+    return result
+  }
+)
 
 /**
  * The data to confirm a return receival request.
@@ -213,7 +294,10 @@ export const confirmReturnReceiveWorkflow = createWorkflow(
         "location_id",
         "canceled_at",
         "items.*",
+        "items.item_id",
+        "items.item.id",
         "items.item.variant_id",
+        "items.item.product_id",
         "items.item.variant.manage_inventory",
         "items.item.variant.inventory_items.inventory_item_id",
         "items.item.variant.inventory_items.required_quantity",
@@ -226,7 +310,7 @@ export const confirmReturnReceiveWorkflow = createWorkflow(
 
     const order: OrderDTO = useRemoteQueryStep({
       entry_point: "orders",
-      fields: ["id", "version", "canceled_at"],
+      fields: ["id", "version", "canceled_at", "created_at"],
       variables: { id: orderReturn.order_id },
       list: false,
       throw_if_key_not_found: true,
@@ -349,9 +433,31 @@ export const confirmReturnReceiveWorkflow = createWorkflow(
       }
     )
 
-    const inventoryAdjustment = transform(
-      { orderReturn, input, returnedQuantityMap },
-      prepareInventoryUpdate
+    const inventoryUpdateInput = transform(
+      { orderReturn, order, returnedQuantityMap },
+      ({ orderReturn, order, returnedQuantityMap }) => {
+        return {
+          orderReturn: {
+            id: orderReturn.id,
+            location_id: orderReturn.location_id,
+            items: orderReturn.items || [],
+          },
+          returnedQuantityMap,
+          orderId: order.id,
+          orderCreatedAt: (order as any).created_at as Date,
+        }
+      }
+    )
+
+    const inventoryUpdateResult = prepareInventoryUpdateWithEligibilityStep(
+      inventoryUpdateInput
+    )
+
+    const autoRestockItems = transform(
+      { inventoryUpdateResult },
+      ({ inventoryUpdateResult }) => {
+        return inventoryUpdateResult.autoRestockItems
+      }
     )
 
     confirmReceiveReturnValidationStep({ order, orderReturn, orderChange })
@@ -364,7 +470,7 @@ export const confirmReturnReceiveWorkflow = createWorkflow(
         orderId: order.id,
         confirmed_by: input.confirmed_by,
       }),
-      adjustInventoryLevelsStep(inventoryAdjustment)
+      adjustInventoryLevelsStep(autoRestockItems)
     )
 
     parallelize(
