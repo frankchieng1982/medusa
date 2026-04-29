@@ -1,5 +1,6 @@
 import { model } from "@medusajs/framework/utils"
 import Product from "./product"
+import ReturnEligibilityRule from "./return-eligibility-rule"
 
 const ProductCategory = model
   .define("ProductCategory", {
@@ -23,6 +24,11 @@ const ProductCategory = model
     }),
     products: model.manyToMany(() => Product, {
       mappedBy: "categories",
+    }),
+    return_eligibility_rules: model.hasMany<
+      () => typeof ReturnEligibilityRule
+    >(() => ReturnEligibilityRule, {
+      mappedBy: "product_category",
     }),
   })
   .cascades({
